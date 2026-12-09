@@ -237,13 +237,33 @@ def get_news(c, n):
 
 
 @st.cache_data(ttl=3600)
+def _info(c):
+    r = A.fetch_info(c)
+    if not r:
+        raise RuntimeError("kosong")  # hasil kosong tidak disimpan di cache
+    return r
+
+
 def get_info(c):
-    return A.fetch_info(c)
+    try:
+        return _info(c)
+    except Exception:
+        return {}
 
 
 @st.cache_data(ttl=3600)
+def _fair(c, last):
+    r = A.fair_value(c, last)
+    if r.get("gagal"):
+        raise RuntimeError(r["catatan"])  # kegagalan tidak disimpan di cache
+    return r
+
+
 def get_fair(c, last):
-    return A.fair_value(c, last)
+    try:
+        return _fair(c, last)
+    except Exception as e:
+        return dict(wajar=None, catatan=str(e))
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -258,7 +278,7 @@ def pg_kandidat(codes):
     bg("stairs", prices=res[0]["Harga"].tolist() if ok else [3, 5, 8, 12, 17, 23, 30], tone="g")
     h(grid([card("Kandidat naik", "Termurah → termahal",
                  more("Hanya saham dengan skor teknikal tinggi, tren naik, RSI belum jenuh beli, proyeksi 5 hari naik, dan cukup likuid. "
-                      "Ini filter momentum, belum teruji akurasinya, bukan jaminan naik.", 60), "g")]))
+                      "Jika daftar lebih dari 150 saham, hanya 150 dengan transaksi terbesar yang dianalisis. Ini filter momentum, belum teruji akurasinya, bukan jaminan naik.", 60), "g")]))
     c1, c2 = st.columns(2)
     ms = c1.slider("Skor teknikal minimum (%)", 15, 60, 25, key="ms")
     mv = c2.slider("Nilai transaksi min/hari (Rp miliar)", 0, 50, 1, key="mv")
@@ -282,7 +302,7 @@ def pg_kandidat(codes):
         has = p is not None and pd.notna(p)
         t = ftone(p) if has else "n"
         fair = (f'<div class="ks">Wajar {rp(r["Harga wajar"])} · <span class="badge {t}">{fp(p)}</span> '
-                f'{flabel(p)}</div>') if has else '<div class="ks">Harga wajar: n/a</div>'
+                f'{flabel(p)}</div>') if has else '<div class="ks">Harga wajar: n/a</div>' + more(r.get("Catatan wajar") or "tidak ada data", 40)
         out.append(f'<div class="card {t}"><div class="kt">{esc(r["Kode"])} · skor {r["Skor %"]:+.0f}%</div>'
                    f'<div class="kv">Rp {r["Harga"]:,}</div><div class="ks">Zona beli {r["Zona beli"]}</div>'
                    f'<span class="chip g">TP1 {r["TP1"]}</span><span class="chip g">TP2 {r["TP2"]}</span>'
