@@ -11,12 +11,13 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import analyzer as A
+import backtest as B
 
 st.set_page_config(page_title="Analisis harga", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 
 TONE = {"g": "#22c55e", "r": "#ef4444", "a": "#f59e0b", "b": "#38bdf8", "n": "#94a3b8"}
 CFG = {"displayModeBar": False}
-PAGES = ["Kandidat", "Keputusan", "Teknikal", "Chart", "Day trade", "Proyeksi", "Berita"]
+PAGES = ["Kandidat", "Backtest", "Keputusan", "Teknikal", "Chart", "Day trade", "Proyeksi", "Berita"]
 
 CSS = """<style>
 .stApp{background:#0b1020;color:#e8ecf4}
@@ -485,6 +486,73 @@ def pg_berita(code, name):
     h('<div class="grid" style="grid-template-columns:1fr">' + "".join(out) + "</div>")
 
 
+def pg_backtest(codes):
+    res = st.session_state.get("bt")
+    ok = bool(res and res.get("trades"))
+    bg("bars", vals=[t["ret"] for t in res["trades"][:60]] if ok else [1, -1, 1, 1, -1, 1, 1])
+    h(grid([card("Backtest", "Uji aturan Kandidat naik",
+                 more("Aturan dijalankan hari demi hari pada data lalu tanpa melihat masa depan. Masuk di harga buka hari berikutnya (atau antri di zona beli), "
+                      "keluar di TP1, stop loss, atau batas hari. Biaya beli 0,15% dan jual 0,25% sudah dihitung.", 60), "b")]))
+    c1, c2, c3 = st.columns(3)
+    bln = c1.slider("Periode (bulan)", 1, 6, 3, key="bbl")
+    hold = c2.slider("Maks. hari menahan", 3, 10, 5, key="bhd")
+    n = c3.slider("Jumlah saham diuji", 20, 150, 60, 10, key="bn")
+    c4, c5 = st.columns(2)
+    ms = c4.slider("Skor teknikal minimum (%)", 15, 60, 25, key="bms")
+    mode = c5.radio("Cara masuk", ["Beli di buka besok", "Antri di zona beli"], key="bmode")
+    if st.button("▶️ Jalankan backtest", type="primary", key="bgo"):
+        bar = st.progress(0.0, text="Mengambil data historis...")
+        data = B.bulk_history(A.top_liquid(list(codes), n))
+        if not data:
+            st.session_state["bt"] = dict(err="Gagal mengambil data historis dari Yahoo. Coba lagi beberapa menit lagi.")
+        else:
+            st.session_state["bt"] = B.jalankan(data, bln, hold, ms, 1e9, "limit" if "Antri" in mode else "open",
+                                                cb=lambda q, t, c: bar.progress(q / t, text=f"Menganalisis {c} ({q}/{t})"))
+        bar.empty()
+        st.rerun(scope="fragment")
+    if res is None:
+        h(grid([card("Belum dijalankan", "", "Tekan tombol di atas. Prosesnya sekitar 1-2 menit.", "n")]))
+        return
+    if res.get("err"):
+        h(grid([card("Gagal", "", esc(res["err"]), "r")]))
+        return
+    r, b = res["ringkas"], res["base"]
+    h(f'<div class="sub">Sinyal {res["mulai"]} s/d {res["akhir"]} · {res["n_stok"]} saham · maks. {res["hold"]} hari · '
+      f'{res["sinyal"]} sinyal, {r.get("n", 0)} transaksi selesai, {res["tak_terisi"]} tidak terisi</div>')
+    if not r.get("n"):
+        h(grid([card("Tidak ada transaksi", "", "Tidak ada sinyal pada periode ini. Coba periode lebih panjang atau skor minimum lebih rendah.", "a")]))
+        return
+    lo, hi = r["ci"]
+    unggul = r["avg"] > 0 and b.get("n") and lo > b["winrate"]
+    t = "a" if r["n"] < 30 else "g" if unggul else "r" if r["avg"] < 0 else "a"
+    kata = ("Sampel terlalu kecil (kurang dari 30 transaksi), belum bisa disimpulkan" if r["n"] < 30 else
+            "Ada indikasi lebih baik dari masuk acak, tetapi belum bukti" if unggul else
+            "Rata-rata rugi setelah biaya" if r["avg"] < 0 else "Belum terbukti lebih baik dari masuk acak")
+    h(f'<div class="hero {t}"><div class="kt">Win rate ({r["n"]} transaksi)</div><div class="kpx">{r["winrate"]:.0f}%</div>'
+      f'<div class="kdec">{kata}</div><div class="ks">Rentang kepercayaan 95%: {lo:.0f}% - {hi:.0f}% · rata-rata per transaksi {fp(r["avg"])} setelah biaya</div></div>')
+    pf = "tak terhingga" if r["pf"] == float("inf") else f"{r['pf']:.2f}"
+    cards = [card("Rata-rata untung / rugi", f"{fp(r['avg_win'])} / {fp(r['avg_loss'])}", f"median {fp(r['med'])}", "g" if r["avg"] > 0 else "r"),
+             card("Profit factor", pf, "total untung dibagi total rugi", "g" if r["pf"] > 1.3 else "a" if r["pf"] > 1 else "r"),
+             card("Cara keluar", f"TP {r['tp']:.0f}% · SL {r['sl']:.0f}%", f"habis waktu {r['waktu']:.0f}%", "n"),
+             card("Target rata-rata", f"TP +{np.mean([x['tp_pct'] for x in res['trades']]):.1f}% / SL {np.mean([x['sl_pct'] for x in res['trades']]):.1f}%",
+                  "win rate harus dibaca bersama ukuran TP dan SL", "n")]
+    if b.get("n"):
+        cards.append(card("Pembanding: masuk acak", f"win {b['winrate']:.0f}% · rata-rata {fp(b['avg'])}", f"{b['n']} simulasi dengan TP/SL yang sama", "n"))
+    h(grid(cards))
+    tr = res["trades"]
+    f = go.Figure(go.Scatter(x=list(range(1, len(tr) + 1)), y=np.cumsum([x["ret"] for x in tr]), line=dict(color=TONE["b"], width=2.5), fill="tozeroy",
+                             fillcolor="rgba(56,189,248,.15)"))
+    f.update_layout(xaxis_title="Transaksi ke-", yaxis_title="Jumlah persen kumulatif")
+    st.plotly_chart(style(f, 300), config=CFG)
+    baris = "".join(f'<tr><td>{esc(x["kode"])}</td><td>{x["tgl"]}</td><td>{x["entry"]:,.0f}</td><td>{x["keluar"]:,.0f}</td><td>{esc(x["alasan"])}</td>'
+                    f'<td style="color:{TONE["g" if x["ret"] > 0 else "r"]}">{fp(x["ret"])}</td></tr>' for x in tr[-25:][::-1])
+    h('<details class="card n"><summary>25 transaksi terakhir</summary><div class="kf" style="overflow-x:auto"><table style="width:100%;font-size:.8rem">'
+      f'<tr><th>Kode</th><th>Sinyal</th><th>Masuk</th><th>Keluar</th><th>Cara</th><th>Hasil</th></tr>{baris}</table></div></details>')
+    h(grid([card("Batasan penting", "", more("1) Daftar saham = daftar syariah sekarang (bias survivor). 2) Periode pendek, hasil sangat bergantung kondisi pasar. "
+                                             "3) Harga bisa tidak terisi persis seperti simulasi, dan TP/SL sehari dianggap kena SL dulu. "
+                                             "4) Tidak menguji harga wajar karena Yahoo tidak menyimpan data fundamental historis.", 60), "a")]))
+
+
 # ---------- Rangka halaman ----------
 h(CSS)
 h('<h1 class="ttl">Analisis harga</h1>')
@@ -492,7 +560,7 @@ page = st.radio("Menu", PAGES, horizontal=True, label_visibility="collapsed", ke
 upl = st.session_state.get("upl")
 universe = A.load_universe(upl.getvalue().decode("utf-8", "ignore") if upl else None)
 c1, c2 = st.columns([5, 2])
-if page != "Kandidat":
+if page not in ("Kandidat", "Backtest"):
     code = c1.selectbox("Saham", list(universe), format_func=lambda c: f"{c} - {universe[c]}", label_visibility="collapsed", key="code")
 else:
     code = st.session_state.get("code")
@@ -508,6 +576,8 @@ def body(page, code, label, codes):
     h(f'<div class="sub">Diperbarui {jam} WIB · otomatis tiap 2,5 menit · data Yahoo Finance (tertunda ~10 menit)</div>')
     if page == "Kandidat":
         return pg_kandidat(codes)
+    if page == "Backtest":
+        return pg_backtest(codes)
     if page == "Berita":
         return pg_berita(code, label)
     try:
